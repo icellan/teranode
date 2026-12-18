@@ -431,12 +431,15 @@ func TestMarkOnLongestChain_StampsACreatingRecordSoNoRollbackClaimsIt(t *testing
 	for _, tc := range []struct {
 		name string
 		seed int
-		mark func(hash *chainhash.Hash) error
+		// stampWrite is which batch write of the call is the stamp: the mark's own guarded write,
+		// which refuses the creating record, comes first on the expression path.
+		stampWrite int
+		mark       func(hash *chainhash.Hash) error
 	}{
-		{"the mark on the longest chain", 8306, func(hash *chainhash.Hash) error {
+		{"the mark on the longest chain", 8306, 2, func(hash *chainhash.Hash) error {
 			return store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*hash}, true)
 		}},
-		{"setMined of a block on the longest chain", 8307, func(hash *chainhash.Hash) error {
+		{"setMined of a block on the longest chain", 8307, 1, func(hash *chainhash.Hash) error {
 			_, err := store.SetMinedMulti(ctx, []*chainhash.Hash{hash}, utxo.MinedBlockInfo{BlockID: 9, BlockHeight: 1000, SubtreeIdx: 0, OnLongestChain: true})
 
 			return err
@@ -450,13 +453,15 @@ func TestMarkOnLongestChain_StampsACreatingRecordSoNoRollbackClaimsIt(t *testing
 			_, err := store.Create(ctx, child, 900, utxo.WithCreating(true))
 			require.NoError(t, err)
 
-			stamps := 0
+			writes := 0
 
 			store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
 				if _, isWrite := records[0].(*aerospike.BatchWrite); isWrite {
-					stamps++
+					writes++
 
-					return aerospike.ErrNetwork
+					if writes == tc.stampWrite {
+						return aerospike.ErrNetwork
+					}
 				}
 
 				return client.BatchOperate(policy, records)
@@ -467,7 +472,7 @@ func TestMarkOnLongestChain_StampsACreatingRecordSoNoRollbackClaimsIt(t *testing
 			require.Error(t, err)
 			require.ErrorIs(t, err, errors.ErrStorageError, "a stamp that failed is a fault of the store, and the error says so")
 			require.True(t, errors.IsRetryableError(err), "the caller retries: %v", err)
-			require.Equal(t, 1, stamps, "the stamp is the only batch write the call sent")
+			require.Equal(t, tc.stampWrite, writes, "the call sends no write after the stamp fails")
 
 			got := &meta.Data{}
 			require.NoError(t, store.GetMeta(ctx, hash, got))
@@ -632,10 +637,9 @@ func TestMarkOnLongestChain_RollsForwardAtTheHeightOfTheRecordsBlock(t *testing.
 	require.NotNil(t, resp.SpendingData, "its input is spent")
 }
 
-// TestMarkOnLongestChain_ReadsTheCreatingStateInBoundedBatches covers the read that comes before the
-// mark. It covers every hash, so it is as wide as the mark: it runs in batches of
-// utxostore_maxMinedBatchSize, and a batch whose read fails leaves only its own hashes out of the
-// mark. The others are still marked, as the mark's own contract says.
+// TestMarkOnLongestChain_ReadsTheCreatingStateInBoundedBatches: on the expression path the mark finds
+// the creating records itself (its guard refuses them) and reads the state of those alone, so a reorg's
+// mark makes one pass over its records instead of two; a failed read leaves only those out.
 func TestMarkOnLongestChain_ReadsTheCreatingStateInBoundedBatches(t *testing.T) {
 	logger := ulogger.NewErrorTestLogger(t)
 	tSettings := test.CreateBaseTestSettings(t)
@@ -688,7 +692,7 @@ func TestMarkOnLongestChain_ReadsTheCreatingStateInBoundedBatches(t *testing.T) 
 		return hashes
 	}
 
-	t.Run("the read is sent in batches, and a creating record in a later batch is still found", func(t *testing.T) {
+	t.Run("only the creating record's state is read, and it is still completed and marked", func(t *testing.T) {
 		hashes := seven(t, 8401)
 
 		var sizes []int
@@ -706,29 +710,23 @@ func TestMarkOnLongestChain_ReadsTheCreatingStateInBoundedBatches(t *testing.T) 
 
 		store.SetBatchOperateFn(nil)
 
-		require.Equal(t, []int{2, 2, 2, 1}, sizes, "seven hashes are read in batches of two")
+		require.Equal(t, []int{1}, sizes, "only the creating record's state is read")
 
 		got := &meta.Data{}
 		require.NoError(t, store.GetMeta(ctx, &hashes[3], got))
-		require.False(t, got.Creating, "the creating record, read in the second batch through reused records, was completed")
+		require.False(t, got.Creating, "the creating record, which the mark refused, was completed")
 
 		for i := range hashes {
 			require.Nil(t, unminedSinceOf(t, &hashes[i]), "transaction %d is marked", i)
 		}
 	})
 
-	t.Run("a batch whose read fails leaves only its own hashes out of the mark", func(t *testing.T) {
+	t.Run("a read of the creating state that fails leaves only the creating record out of the mark", func(t *testing.T) {
 		hashes := seven(t, 8402)
-
-		batch := 0
 
 		store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
 			if isStateRead(records) {
-				batch++
-
-				if batch == 3 {
-					return aerospike.ErrNetwork
-				}
+				return aerospike.ErrNetwork
 			}
 
 			return client.BatchOperate(policy, records)
@@ -742,13 +740,13 @@ func TestMarkOnLongestChain_ReadsTheCreatingStateInBoundedBatches(t *testing.T) 
 		store.SetBatchOperateFn(nil)
 
 		for i := range hashes {
-			if i == 4 || i == 5 {
-				require.NotNil(t, unminedSinceOf(t, &hashes[i]), "transaction %d was in the batch that could not be read: it is not known to be complete, so it is not marked", i)
+			if i == 3 {
+				require.NotNil(t, unminedSinceOf(t, &hashes[i]), "the creating record's state could not be read: it is not known to be complete, so it is not marked")
 
 				continue
 			}
 
-			require.Nil(t, unminedSinceOf(t, &hashes[i]), "transaction %d is marked although another batch failed", i)
+			require.Nil(t, unminedSinceOf(t, &hashes[i]), "transaction %d is marked although the read failed", i)
 		}
 	})
 }

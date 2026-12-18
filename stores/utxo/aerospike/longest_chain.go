@@ -92,6 +92,36 @@ func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []c
 		return s.markTransactionsOnLongestChain(ctx, txHashes, onLongestChain)
 	}
 
+	// On the expression path the mark finds the creating records itself: its guard refuses them and
+	// writes nothing to them, so only those few are read and settled before their own mark. That
+	// spares a reorg a read of every record before its mark. The native sub-op 14 does not know the
+	// creating bin, and at lanes the mark on the longest chain writes nothing, so both settle first.
+	if s.useNativeMark() || s.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes {
+		return s.settleAndMarkOnLongestChain(ctx, txHashes)
+	}
+
+	creating, err := s.markLongestChain(ctx, txHashes, true, true)
+	if len(creating) == 0 {
+		return err
+	}
+
+	s.logger.Infof("[MarkTransactionsOnLongestChain] settling %d creating records the mark refused", len(creating))
+
+	settleErr := s.settleAndMarkOnLongestChain(ctx, creating)
+
+	switch {
+	case err == nil:
+		return settleErr
+	case settleErr == nil:
+		return err
+	default:
+		return errors.Join(err, settleErr)
+	}
+}
+
+// settleAndMarkOnLongestChain settles the creating records among txHashes (rollForwardCreatingRecords)
+// and then marks every record it did not leave unsettled.
+func (s *Store) settleAndMarkOnLongestChain(ctx context.Context, txHashes []chainhash.Hash) error {
 	ptrs := make([]*chainhash.Hash, len(txHashes))
 	for i := range txHashes {
 		ptrs[i] = &txHashes[i]
@@ -144,9 +174,18 @@ func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []c
 // rule. A mark on the longest chain writes nothing, and a mark off it only removes the markOwed
 // stamp. The settle in MarkTransactionsOnLongestChain runs at every step.
 func (s *Store) markTransactionsOnLongestChain(ctx context.Context, txHashes []chainhash.Hash, onLongestChain bool) error {
+	_, err := s.markLongestChain(ctx, txHashes, onLongestChain, false)
+
+	return err
+}
+
+// markLongestChain is markTransactionsOnLongestChain. With guardCreating, which needs onLongestChain and
+// takes the expression path, each write first checks that its record is not creating: a creating
+// record is left as it was, and its hash is returned in creating for the caller to settle.
+func (s *Store) markLongestChain(ctx context.Context, txHashes []chainhash.Hash, onLongestChain, guardCreating bool) (creating []chainhash.Hash, err error) {
 	atLanes := s.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
 	if len(txHashes) == 0 || (atLanes && onLongestChain) {
-		return nil
+		return nil, nil
 	}
 
 	allErrors := make([]error, 0, 10)
@@ -276,7 +315,18 @@ func (s *Store) markTransactionsOnLongestChain(ctx context.Context, txHashes []c
 	// which sub-op 14 does not know, and its expression write is one conditional put per record.
 	var nativeOps []*aerospike.Operation
 
-	native := onLongestChain && s.useNativeMark()
+	// The guard fails, and so writes nothing, on a creating record: OP_NOT_APPLICABLE, which no other
+	// operation of the mark returns (they evaluate with EvalNoFail).
+	if guardCreating {
+		guard := aerospike.ExpReadOp(creatingGuardBin, aerospike.ExpCond(
+			aerospike.ExpBinExists(fields.Creating.String()), aerospike.ExpUnknown(),
+			aerospike.ExpBoolVal(true),
+		), aerospike.ExpReadFlagDefault)
+
+		exprOps = append([]*aerospike.Operation{guard}, exprOps...)
+	}
+
+	native := onLongestChain && s.useNativeMark() && !guardCreating
 	if native {
 		// +1: the store height trails the block being validated, the allowance the spend path makes
 		payload, encErr := encodeMarkLongestChainPayload(onLongestChain, currentBlockHeight+1, retention, unminedSince)
@@ -404,6 +454,14 @@ func (s *Store) markTransactionsOnLongestChain(ctx context.Context, txHashes []c
 					// records come back with neither a record nor an error, and are resent below. The
 					// other nodes' records keep their native results and their page follow-ups.
 					nodeRejected = true
+				} else if err != nil && guardCreating && n == 1 && isOpNotApplicable(err) {
+					// A one-record batch goes out as a single operate, so the guard's refusal comes back as
+					// the call's error: the record is creating, and nothing was written.
+					mu.Lock()
+					creating = append(creating, batchHashes[0])
+					mu.Unlock()
+
+					return rejected
 				} else if err != nil {
 					count := int64(len(batchRecords))
 					atomic.AddInt64(&errorCount, count)
@@ -493,6 +551,14 @@ func (s *Store) markTransactionsOnLongestChain(ctx context.Context, txHashes []c
 						continue // on the longest chain already: nothing written, so no page follows
 					}
 
+					if guardCreating && isOpNotApplicable(recErr) {
+						mu.Lock()
+						creating = append(creating, batchHashes[j])
+						mu.Unlock()
+
+						continue // creating: nothing written, the caller settles it
+					}
+
 					if errors.Is(recErr, aerospike.ErrKeyNotFound) {
 						atomic.AddInt64(&missingCount, 1)
 						mu.Lock()
@@ -560,7 +626,7 @@ func (s *Store) markTransactionsOnLongestChain(ctx context.Context, txHashes []c
 	}
 
 	if err := g.Wait(); err != nil {
-		return err
+		return creating, err
 	}
 
 	attempted := len(txHashes)
@@ -593,10 +659,10 @@ func (s *Store) markTransactionsOnLongestChain(ctx context.Context, txHashes []c
 			s.logger.Errorf("[MarkTransactionsOnLongestChain] %d further pagination-record DAH errors were not returned", dropped)
 		}
 
-		return errors.Join(allErrors...)
+		return creating, errors.Join(allErrors...)
 	}
 
-	return nil
+	return creating, nil
 }
 
 // applyLongestChainChildDAH applies the pagination-record follow-ups of one batch through the shared
@@ -818,6 +884,16 @@ const (
 	// nativeMarkOnChainAlready: the record had no unmined_since, so the mark's filter skipped it.
 	nativeMarkOnChainAlready
 )
+
+// creatingGuardBin names the result of the mark's guard against creating records (markLongestChain).
+const creatingGuardBin = "creatingGuard"
+
+// isOpNotApplicable reports whether err is Aerospike's "an operation's expression could not be
+// evaluated" result: the mark's guard against creating records failed, and nothing was written.
+func isOpNotApplicable(err error) bool {
+	var aErr aerospike.Error
+	return errors.As(err, &aErr) && aErr.Matches(types.OP_NOT_APPLICABLE)
+}
 
 // nativeMarkResult reads one sub-op 14 result into res. A missing record comes back as
 // KEY_NOT_FOUND (the native write is UPDATE_ONLY) or as a TX_NOT_FOUND status; a PARAMETER_ERROR
